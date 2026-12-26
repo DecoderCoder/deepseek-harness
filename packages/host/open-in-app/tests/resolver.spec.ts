@@ -581,10 +581,12 @@ describe('launchResolved', () => {
         },
       }),
     )).resolves.toBe('launched')
-    // The opener is the shipped Explorer channel; the detached spawner never runs.
+    // The opener is the shipped Explorer channel plus its foreground activation; the detached spawner never runs.
     expect(spawns).toEqual([])
-    expect(commands).toEqual([
-      ['explorer.exe', 'file:///C:/w/dir'],
+    expect(commands).toHaveLength(2)
+    expect(commands[0]).toEqual(['explorer.exe', 'file:///C:/w/dir'])
+    expect(commands[1]?.slice(0, 7)).toEqual([
+      'powershell.exe', '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
     ])
   })
 

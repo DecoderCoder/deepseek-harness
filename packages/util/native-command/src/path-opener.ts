@@ -27,6 +27,49 @@ export interface PathOpenerInternals {
 const BROWSER_DOCUMENTS = new Set(['.html', '.htm', '.xhtml', '.svg'])
 
 /**
+ * Windows Explorer creates a folder window without foreground rights when a background Host launches it.
+ * Locate that folder's window, then minimize and restore it so the shell activates it for the user.
+ */
+const EXPLORER_FOCUS_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class DshExplorerFocus {
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int cmd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+'@
+$encoded = '__DSH_TARGET__'
+$target = [IO.Path]::GetFullPath([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))).TrimEnd('\')
+$shell = New-Object -ComObject Shell.Application
+$deadline = [DateTime]::UtcNow.AddSeconds(3)
+while ([DateTime]::UtcNow -lt $deadline) {
+  foreach ($window in $shell.Windows()) {
+    try {
+      $actual = ([string]$window.Document.Folder.Self.Path).TrimEnd('\')
+      if ($actual -eq $target) {
+        $hwnd = [intptr]$window.HWND
+        [void][DshExplorerFocus]::ShowWindowAsync($hwnd, 6)
+        Start-Sleep -Milliseconds 150
+        [void][DshExplorerFocus]::ShowWindowAsync($hwnd, 9)
+        [void][DshExplorerFocus]::SetForegroundWindow($hwnd)
+        $until = [DateTime]::UtcNow.AddMilliseconds(750)
+        do {
+          Start-Sleep -Milliseconds 50
+          if ([DshExplorerFocus]::GetForegroundWindow() -eq $hwnd) { exit 0 }
+        } while ([DateTime]::UtcNow -lt $until)
+        exit 1
+      }
+    } catch {}
+  }
+  Start-Sleep -Milliseconds 100
+}
+exit 1
+`
+
+/**
  * The macOS bundle registered for `https` — the default browser, as
  * LaunchServices records it. The nested version dict is stripped first
  * because it carries its own `LSHandlerRoleAll`.
@@ -75,12 +118,30 @@ async function openInBrowser(
   return false
 }
 
-/** Native path-open intent; macOS distinguishes text editing from file association. */
-type PathOpenIntent = 'default' | 'association' | 'text-editor'
+/** Native path-open intent; macOS distinguishes text editing from file association, and folder foregrounds Explorer. */
+type PathOpenIntent = 'default' | 'association' | 'text-editor' | 'folder'
 
 /** Whether one environment marker is set to a non-empty value. */
 function present(value: string | undefined): boolean {
   return value !== undefined && value !== ''
+}
+
+/**
+ * Best-effort foreground activation for a folder already handed to Explorer.
+ * Missing PowerShell or an unrecognized window must not turn a successful open into a failure.
+ */
+async function focusExplorerFolder(path: string, signal: AbortSignal, run: PathOpenerRunner): Promise<void> {
+  const target = Buffer.from(path, 'utf8').toString('base64')
+  const script = EXPLORER_FOCUS_SCRIPT.replace('__DSH_TARGET__', target)
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  try {
+    await run('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded,
+    ], signal, 'hidden')
+  } catch {
+    signal.throwIfAborted()
+    // Explorer already opened the folder; only foreground activation was best effort.
+  }
 }
 
 /**
@@ -126,18 +187,24 @@ async function runExplorer(args: readonly string[], signal: AbortSignal, run: Pa
  * @param path - Windows-resolvable path; Explorer receives its encoded file URI as one argv element, never a command string.
  * @param signal - caller lifetime; abort terminates the command.
  * @param run - shell-free command runner.
+ * @param directory - whether path is a folder, whose Explorer window is then brought foreground.
  */
-async function openWindowsPath(path: string, signal: AbortSignal, run: PathOpenerRunner): Promise<void> {
+async function openWindowsPath(
+  path: string, signal: AbortSignal, run: PathOpenerRunner, directory: boolean,
+): Promise<void> {
   await runExplorer([explorerTarget(path)], signal, run)
+  if (directory) await focusExplorerFolder(path, signal, run)
 }
 
 /** Translate a WSL path before handing it to the Windows desktop. */
-async function openWslPath(path: string, signal: AbortSignal, run: PathOpenerRunner): Promise<void> {
+async function openWslPath(
+  path: string, signal: AbortSignal, run: PathOpenerRunner, directory: boolean,
+): Promise<void> {
   const translated = await run('wslpath', ['-w', path], signal, 'hidden')
   signal.throwIfAborted()
   const windowsPath = translated.stdout.replace(/[\r\n]+$/, '')
   if (windowsPath === '') throw new Error('wslpath returned no Windows path')
-  await openWindowsPath(windowsPath, signal, run)
+  await openWindowsPath(windowsPath, signal, run, directory)
 }
 
 /** Dispatch one shell-free platform command for the requested open intent. */
@@ -161,13 +228,13 @@ async function openNativePathWithIntent(
   }
 
   if (platform === 'win32') {
-    await openWindowsPath(path, signal, run)
+    await openWindowsPath(path, signal, run, intent === 'folder')
     return
   }
 
   if (platform === 'linux') {
     if (wsl) {
-      await openWslPath(path, signal, run)
+      await openWslPath(path, signal, run, intent === 'folder')
       return
     }
     await run('xdg-open', [path], signal, 'hidden')
@@ -237,6 +304,22 @@ export function openNativeTextFile(
   internals: PathOpenerInternals = {},
 ): Promise<void> {
   return openNativePathWithIntent(path, signal, 'text-editor', internals)
+}
+
+/**
+ * Open an existing folder in the desktop's file manager. On Windows this also brings the Explorer
+ * window foreground after the shell hands the launch to its desktop process. Opening through the
+ * same Explorer invocation preserves the shell's association handling and error semantics.
+ * @param path - absolute folder path on this host or its Windows desktop.
+ * @param signal - caller/connection lifetime; abort terminates the native command.
+ * @param internals - Platform, environment, and runner hooks for deterministic tests.
+ */
+export function openNativeFolder(
+  path: string,
+  signal: AbortSignal,
+  internals: PathOpenerInternals = {},
+): Promise<void> {
+  return openNativePathWithIntent(path, signal, 'folder', internals)
 }
 
 /** File-manager behavior available on the serving Host, including WSL's Windows desktop. */

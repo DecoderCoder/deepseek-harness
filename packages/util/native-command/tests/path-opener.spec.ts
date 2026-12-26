@@ -17,7 +17,7 @@ vi.mock('node:child_process', () => ({ execFile: execFileMock }))
 
 import { release as osRelease } from 'node:os'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { canOpenNativePath, nativeFileManager, revealNativePath, openNativeAssociatedPath, openNativePath, openNativeTextFile, type PathOpenerRunner } from '../src/index.ts'
+import { canOpenNativePath, nativeFileManager, revealNativePath, openNativeAssociatedPath, openNativeFolder, openNativePath, openNativeTextFile, type PathOpenerRunner } from '../src/index.ts'
 
 const signal = () => new AbortController().signal
 
@@ -480,6 +480,73 @@ it.each([
   expect(run).toHaveBeenCalledWith('explorer.exe', ['/select,', target], expect.any(AbortSignal), 'visible')
 })
 
+
+describe('Windows Explorer foreground activation', () => {
+  type Call = { command: string; args: readonly string[]; window: 'hidden' | 'visible' }
+
+  it('brings an opened Windows folder window to foreground without failing the open', async () => {
+    const calls: Call[] = []
+    const run = vi.fn<PathOpenerRunner>(async (command, args, _signal, window) => {
+      calls.push({ command, args, window })
+      return { stdout: '', stderr: '' }
+    })
+    await openNativeFolder('C:\\work\\folder', signal(), { platform: 'win32', run })
+    expect(calls.map(call => [call.command, call.window])).toEqual([
+      ['explorer.exe', 'visible'],
+      ['powershell.exe', 'hidden'],
+    ])
+    const args = calls[1]?.args ?? []
+    expect(args.slice(0, -1)).toEqual([
+      '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand',
+    ])
+    const script = Buffer.from(args.at(-1) ?? '', 'base64').toString('utf16le')
+    expect(script).toContain(Buffer.from('C:\\work\\folder', 'utf8').toString('base64'))
+  })
+
+  it('leaves the default Windows path opener without foreground activation', async () => {
+    const run = vi.fn<PathOpenerRunner>(async () => ({ stdout: '', stderr: '' }))
+    await openNativePath('C:\\work\\report.txt', signal(), { platform: 'win32', run })
+    expect(run).toHaveBeenCalledExactlyOnceWith(
+      'explorer.exe', ['file:///C:/work/report.txt'], expect.any(AbortSignal), 'visible',
+    )
+  })
+
+  it('keeps a successful open when the foreground helper is unavailable', async () => {
+    const run = vi.fn<PathOpenerRunner>(async (command) => {
+      if (command === 'powershell.exe') throw new Error('PowerShell unavailable')
+      return { stdout: '', stderr: '' }
+    })
+    await expect(openNativeFolder('C:\\work\\folder', signal(), { platform: 'win32', run })).resolves.toBeUndefined()
+    expect(run.mock.calls.map(([command]) => command)).toEqual(['explorer.exe', 'powershell.exe'])
+  })
+
+  it('propagates cancellation during foreground activation', async () => {
+    const abort = new AbortController()
+    const reason = new Error('cancelled')
+    const run = vi.fn<PathOpenerRunner>(async (command) => {
+      if (command === 'powershell.exe') {
+        abort.abort(reason)
+        throw new Error('activation interrupted')
+      }
+      return { stdout: '', stderr: '' }
+    })
+    await expect(openNativeFolder('C:\\work\\folder', abort.signal, { platform: 'win32', run })).rejects.toBe(reason)
+  })
+
+  it('activates the translated Windows path of a WSL folder', async () => {
+    const calls: Call[] = []
+    const run = vi.fn<PathOpenerRunner>(async (command, args, _signal, window) => {
+      calls.push({ command, args, window })
+      return { stdout: command === 'wslpath' ? 'C:\\work\\folder\r\n' : '', stderr: '' }
+    })
+    await openNativeFolder('/home/test/folder', signal(), {
+      platform: 'linux', osRelease: '6.8.0-generic', env: { WSL_DISTRO_NAME: 'Ubuntu' }, run,
+    })
+    expect(calls.map(call => call.command)).toEqual(['wslpath', 'explorer.exe', 'powershell.exe'])
+    const script = Buffer.from(calls[2]?.args.at(-1) ?? '', 'base64').toString('utf16le')
+    expect(script).toContain(Buffer.from('C:\\work\\folder', 'utf8').toString('base64'))
+  })
+})
 
 it.each(['.html', '.svg'])('uses the file association for %s despite a configured browser', async (extension) => {
   const path = `/work/report${extension}`

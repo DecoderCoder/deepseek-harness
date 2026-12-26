@@ -8,7 +8,7 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir, platform as osPlatform } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import {
-  canOpenNativePath, desktopDataDirectories, desktopEntryFields, launchDetached, openNativePath, runNativeCommand,
+  canOpenNativePath, desktopDataDirectories, desktopEntryFields, launchDetached, openNativeFolder, runNativeCommand,
   type DetachedLaunchOptions, type NativeCommandRunner,
 } from '@deepseek-ai/dsh-native-command'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
@@ -645,7 +645,7 @@ function isMissingExecutable(error: unknown): boolean {
 function runShellOpen(
   path: string, watchMs: number, internals: ResolvedInternals,
 ): Promise<OpenInAppLaunchOutcome> {
-  const opening = openNativePath(path, new AbortController().signal, {
+  const opening = openNativeFolder(path, new AbortController().signal, {
     platform: internals.platform, run: internals.run, env: internals.env,
   })
   return new Promise((resolve) => {
