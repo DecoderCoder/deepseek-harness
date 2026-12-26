@@ -15,6 +15,7 @@ export {
   openNativePath,
   openNativeAssociatedPath,
   openNativeTextFile,
+  openNativeFolder,
 } from './path-opener.ts'
 export type {
   NativeFileManager,
